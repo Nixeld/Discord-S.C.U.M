@@ -26,7 +26,22 @@ class Types:
 		21: "thread_starter_message",
 		22: "guild_invite_reminder",
 		23: "context_menu_command",
-		24: "auto_moderation_action"
+		24: "auto_moderation_action",
+		25: "role_subscription_purchase",
+		26: "interaction_premium_upsell",
+		27: "stage_start",
+		28: "stage_end",
+		29: "stage_speaker",
+		30: "stage_raise_hand",
+		31: "stage_topic",
+		32: "guild_application_premium_subscription",
+		36: "guild_incident_alert_mode_enabled",
+		37: "guild_incident_alert_mode_disabled",
+		38: "guild_incident_report_raid",
+		39: "guild_incident_report_false_alarm",
+		44: "purchase_notification",
+		46: "poll_result",
+		63: "emoji_added"
 	}
 
 	channelTypes = {
@@ -42,7 +57,8 @@ class Types:
 		12: "private_thread",
 		13: "guild_stage_voice",
 		14: "guild_directory",
-		15: "guild_forum"
+		15: "guild_forum",
+		16: "guild_media"
 	}
 
 	relationshipTypes = {
