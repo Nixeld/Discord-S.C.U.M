@@ -42,6 +42,9 @@ class ConnectionResumableException(Exception): #for certain close codes. "except
 class ConnectionManuallyClosedException(Exception):
 	pass
 
+#close codes that must not resume the old session (re-identify instead)
+NON_RESUMABLE_CLOSE_CODES = {4001, 4002, 4003, 4004, 4005, 4007, 4010, 4011, 4012, 4013, 4014}
+
 def exceptionChecker(e, types): #this is an A or B or ... check
 	for i in types:
 		if isinstance(e,i):
@@ -51,7 +54,7 @@ def exceptionChecker(e, types): #this is an A or B or ... check
 #gateway class
 class GatewayServer:
 
-	__slots__ = ['token', 'super_properties', 'auth', 'RESTurl', 'sessionobj', 'proxy_host', 'proxy_port', 'proxy_type', 'proxy_auth', 'keepData', 'log', 'interval', 'session_id', 'sequence', 'READY', 'session', 'ws', '_after_message_hooks', '_last_err', '_last_close_event', 'connected', 'resumable', 'voice_data', 'memberFetchingStatus', 'resetMembersOnSessionReconnect', 'updateSessionData', 'guildMemberSearches', '_last_ack', 'latency', 'request', 'parse', '_zlib', 'connectionKwargs']
+	__slots__ = ['token', 'super_properties', 'auth', 'RESTurl', 'sessionobj', 'proxy_host', 'proxy_port', 'proxy_type', 'proxy_auth', 'keepData', 'log', 'interval', 'session_id', 'sequence', 'READY', 'session', 'ws', '_after_message_hooks', '_last_err', '_last_close_event', '_intentional_close', '_heartbeat_gen', 'connected', 'resumable', 'voice_data', 'memberFetchingStatus', 'resetMembersOnSessionReconnect', 'updateSessionData', 'guildMemberSearches', '_last_ack', 'latency', 'request', 'parse', '_zlib', 'connectionKwargs']
 
 	class OPCODE:
 		# Name                         Code  Client Action   Description
@@ -127,6 +130,8 @@ class GatewayServer:
 		self._after_message_hooks = []
 		self._last_err = None
 		self._last_close_event = None
+		self._intentional_close = False
+		self._heartbeat_gen = 0
 
 		self.connected = False
 		self.resumable = False
@@ -176,6 +181,7 @@ class GatewayServer:
 
 	def on_open(self, ws):
 		self.connected = True
+		self._intentional_close = False
 		self.memberFetchingStatus = {"first": []}
 		Logger.log("[gateway] Connected to websocket.", None, self.log)
 		if not self.resumable:
@@ -189,39 +195,46 @@ class GatewayServer:
 			
 		else:
 			self.resumable = False
-			self.send({"op": self.OPCODE.RESUME, "d": {"token": self.token, "session_id": self.session_id, "seq": self.sequence-1 if self.sequence>0 else self.sequence}})
+			#sequence tracks Discord's last 's', which is what RESUME expects
+			self.send({"op": self.OPCODE.RESUME, "d": {"token": self.token, "session_id": self.session_id, "seq": self.sequence}})
 
 	def on_message(self, ws, message):
 		response = self.decompress(message)
-		if response['op'] != self.OPCODE.HEARTBEAT_ACK:
+		#trust Discord's sequence ('s') over a local counter: locally-incremented
+		#counts drift whenever a message is missed, which breaks RESUME
+		if response.get('s') is not None:
+			self.sequence = response['s']
+		elif response['op'] != self.OPCODE.HEARTBEAT_ACK:
 			self.sequence += 1
 		resp = Resp(copy.deepcopy(response))
 		Logger.log('[gateway] < {}'.format(response), LogLevel.RECEIVE, self.log)
 		if response['op'] == self.OPCODE.HELLO: #only happens once, first message sent to client
 			self.interval = (response["d"]["heartbeat_interval"])/1000 #if this fails make an issue and I'll revert it back to the old method (slightly smaller wait time than heartbeat)
-			thread.start_new_thread(self._heartbeat, ())
+			#supersede any heartbeat loop from a previous connection; without this,
+			#every reconnect leaks another loop all heartbeating on the new socket
+			self._heartbeat_gen += 1
+			thread.start_new_thread(self._heartbeat, (self._heartbeat_gen,))
 		elif response['op'] == self.OPCODE.HEARTBEAT_ACK:
 			if self._last_ack != None:
 				self.latency = time.perf_counter() - self._last_ack
+			self._last_ack = None #a missed ack (stays set) is how _heartbeat spots a zombie
 		elif response['op'] == self.OPCODE.HEARTBEAT:
 			self.send({"op": self.OPCODE.HEARTBEAT,"d": self.sequence})
 		elif response['op'] == self.OPCODE.INVALID_SESSION:
 			Logger.log("[gateway] Invalid session.", None, self.log)
 			self._last_err = InvalidSessionException("Invalid Session Error.")
-			if self.resumable:
-				self.resumable = False
-				self.sequence = 0
-				self.close()
-			else:
-				self.sequence = 0
-				self.close()
+			self.resumable = False
+			self.close()
+			return
 		elif response['op'] == self.OPCODE.RECONNECT:
 			Logger.log("[gateway] Received opcode 7 (reconnect).", None, self.log)
 			self._last_err = NeedToReconnectException("Discord sent an opcode 7 (reconnect).")
 			self.close()
+			return
 		if self.interval == None:
 			Logger.log("[gateway] Identify failed.", None, self.log)
 			self.close()
+			return
 		if resp.event.ready:
 			self._last_err = None
 			self.session_id = response['d']['session_id']
@@ -245,25 +258,41 @@ class GatewayServer:
 	def on_close(self, ws, close_code, close_msg):
 		self.connected = False
 		self.READY = False #reset self.READY
-		if close_code or close_msg:
-			self._last_close_event = {"code": close_code, "reason": close_msg}
-			Logger.log("[gateway] close status code: " + str(close_code), None, self.log)
-			Logger.log("[gateway] close message: " + str(close_msg), None, self.log)
-			if not (4000<close_code<=4010):
-				self.resumable = True
-				self._last_err = ConnectionResumableException("Connection is resumable.")
-			if close_code in (None, 1000, 1001, 1006):
-				self._last_err = ConnectionManuallyClosedException("Disconnection initiated by client using close function.")
+		self._last_close_event = {"code": close_code, "reason": close_msg}
+		Logger.log("[gateway] close status code: " + str(close_code), None, self.log)
+		Logger.log("[gateway] close message: " + str(close_msg), None, self.log)
+		#only an intentional local close() is "manual". server/network closes
+		#(1000/1001/1006, 4000, ...) are resumable unless Discord says otherwise;
+		#marking them manually-closed is what made run() break instead of reconnecting
+		if exceptionChecker(self._last_err, [InvalidSessionException, NeedToReconnectException]):
+			pass #internal reconnect paths already chose the outcome; don't overwrite
+		elif self._intentional_close:
+			self._last_err = ConnectionManuallyClosedException("Disconnection initiated by client using close function.")
+		elif close_code in NON_RESUMABLE_CLOSE_CODES:
+			self.resumable = False
+			self._last_err = InvalidSessionException("Non-resumable close code {}.".format(close_code))
+		elif self.session_id is not None:
+			self.resumable = True
+			self._last_err = ConnectionResumableException("Connection is resumable.")
+		else:
+			self._last_err = ConnectionResumableException("Connection dropped before READY; re-identifying.")
 		Logger.log('[gateway] websocket closed', None, self.log)
 
 	#Discord needs heartbeats, or else connection will sever
-	def _heartbeat(self):
+	def _heartbeat(self, gen):
 		Logger.log("[gateway] entering heartbeat", None, self.log)
-		while self.connected:
+		while self.connected and gen == self._heartbeat_gen:
 			if self.interval == None: #can't replicate the issue so consider this a temp patch
 				self.interval = 41.25
 			time.sleep(self.interval)
-			if not self.connected:
+			if not self.connected or gen != self._heartbeat_gen:
+				break
+			if self._last_ack is not None:
+				#previous heartbeat was never acked: zombie connection, force resume
+				Logger.log("[gateway] No heartbeat ack; treating connection as zombie and resuming.", None, self.log)
+				self.resumable = True
+				self._last_err = ConnectionResumableException("Connection is resumable.")
+				self.close()
 				break
 			self.send({"op": self.OPCODE.HEARTBEAT,"d": self.sequence})
 			self._last_ack = time.perf_counter()
@@ -275,9 +304,14 @@ class GatewayServer:
 		self.ws.send(json.dumps(payload))
 
 	def close(self):
+		#an explicit close() stops auto-reconnect; server/network drops go through
+		#on_close() instead and stay resumable. Internal reconnect paths (zombie /
+		#INVALID_SESSION / opcode 7) set _last_err first and are preserved below.
+		if not exceptionChecker(self._last_err, [InvalidSessionException, NeedToReconnectException, ConnectionResumableException]):
+			self._intentional_close = True
 		self.connected = False
 		self.READY = False #reset self.READY
-		if not exceptionChecker(self._last_err, [InvalidSessionException, NeedToReconnectException]):
+		if not exceptionChecker(self._last_err, [InvalidSessionException, NeedToReconnectException, ConnectionResumableException]):
 			self._last_err = ConnectionManuallyClosedException("Disconnection initiated by client using close function.")
 		Logger.log('[gateway] websocket closed', None, self.log) #don't worry if this message prints twice
 		self.ws.close()
@@ -334,13 +368,18 @@ class GatewayServer:
 		self.voice_data = {}
 		self.resumable = False #you can't resume anyways without session_id and sequence
 		self._last_ack = None
+		self._intentional_close = False
+		self._heartbeat_gen += 1 #stop any heartbeat loop still pointing at the old socket
 		self.memberFetchingStatus = {"first": []}
 
 	#kinda influenced by https://github.com/scrubjay55/Reddit_ChatBot_Python (Apache License 2.0)
 	def run(self, auto_reconnect=True):
 		if auto_reconnect:
+			consecutive_failures = 0
 			while True:
 				try:
+					self._intentional_close = False
+					self._last_err = None
 					self._zlib = zlib.decompressobj()
 					self.ws.run_forever(
 						ping_interval=10,
@@ -351,26 +390,36 @@ class GatewayServer:
 						proxy_type=self.proxy_type,
 						**self.connectionKwargs
 					)
+					#run_forever returned (socket closed); _last_err was set by on_close()/close()
+					if self._last_err is None:
+						self._last_err = ConnectionResumableException("Connection closed.")
 					raise self._last_err
 				except KeyboardInterrupt:
 					self._last_err = KeyboardInterrupt("Keyboard Interrupt Error")
 					Logger.log("[gateway] Connection forcibly closed using Keyboard Interrupt.", None, self.log)
 					break
 				except Exception as e:
-					if auto_reconnect:
-						if not exceptionChecker(e, [KeyboardInterrupt]):
-							if exceptionChecker(e, [ConnectionResumableException]):
-								self._last_err = None
-								waitTime = random.randrange(1,6)
-								Logger.log("[gateway] Connection Dropped. Attempting to resume last valid session in {} seconds.".format(waitTime), None, self.log)
-								time.sleep(waitTime)
-							elif exceptionChecker(e, [ConnectionManuallyClosedException]):
-								Logger.log("[gateway] Connection forcibly closed using close function.", None, self.log)
-								break
-							else:
-								self.resetSession()
-								Logger.log("[gateway] Connection Dropped. Retrying in 10 seconds.", None, self.log)
-								time.sleep(10)
+					if exceptionChecker(e, [KeyboardInterrupt]):
+						break
+					if exceptionChecker(e, [ConnectionManuallyClosedException]):
+						Logger.log("[gateway] Connection forcibly closed using close function.", None, self.log)
+						break
+					consecutive_failures += 1
+					if exceptionChecker(e, [ConnectionResumableException]) and not self.resumable:
+						#dropped before READY (no session to resume): re-identify clean
+						self.resetSession()
+					elif exceptionChecker(e, [ConnectionResumableException, NeedToReconnectException]):
+						self._last_err = None
+						waitTime = random.randrange(1,6)
+						Logger.log("[gateway] Connection Dropped. Attempting to resume last valid session in {} seconds.".format(waitTime), None, self.log)
+						time.sleep(waitTime)
+					else:
+						self.resetSession()
+						Logger.log("[gateway] Connection Dropped. Retrying in 10 seconds.", None, self.log)
+						time.sleep(10)
+					if self.READY:
+						consecutive_failures = 0
+					time.sleep(min(consecutive_failures, 5)) #small backoff so a dead token/network doesn't hot-loop
 		else:
 			self._zlib = zlib.decompressobj()
 			self.ws.run_forever(
