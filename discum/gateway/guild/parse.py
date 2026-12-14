@@ -48,7 +48,7 @@ class GuildParse(object):
 		#take care of roles
 		guilddata["roles"] = {j["id"]:j for j in response["d"]["roles"]}
 		#take care of channels
-		guilddata["channels"] = {k["id"]:dict(k,**{"type":Types.channelTypes[k["type"]]}) for k in response["d"]["channels"]}
+		guilddata["channels"] = {k["id"]:dict(k,**{"type":Types.channelTypes.get(k["type"], "unknown")}) for k in response["d"]["channels"]}
 		return guilddata
 
 	@staticmethod
