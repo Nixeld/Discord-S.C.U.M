@@ -18,7 +18,7 @@ URL = 'https://github.com/Nixeld/Discord-S.C.U.M'
 AUTHOR = 'Merubokkusu'
 EMAIL = 'loser@merubokkusu.com'
 REQUIRES_PYTHON = '>=2.7.0'
-VERSION = '1.4.3'
+VERSION = '1.4.4'
 
 # What packages are required for this module to be executed?
 REQUIRED = [

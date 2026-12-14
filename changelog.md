@@ -1,4 +1,10 @@
 # Changelog
+# 1.4.4
+### Fixed
+- fixed KeyError crash on unknown message/channel types (unknown types now parse as "unknown"/"unknown_<type>")
+- fixed gateway auto-reconnect (server/network drops are resumable, zombie heartbeat detection, heartbeat thread leak on reconnect, RESUME now uses Discord's sequence)
+### Added
+- documented message types 25-32, 36-39, 44, 46 and channel type guild_media (16)
 # 1.4.3
 ### Changed
 - updated channelTypes
